@@ -1,0 +1,20 @@
+name: 'chess_analytics'
+version: '1.0.0'
+config-version: 2
+
+profile: 'chess_analytics'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+vars:
+  min_games_threshold: 3   # Minimum games for a recommendation to be valid
+  lookback_days: 365       # How far back to look for games
