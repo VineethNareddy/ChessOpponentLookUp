@@ -1,67 +1,198 @@
 # Automated Chess Analytics Pipeline
 
-This project aims to build a robust ELT pipeline that ingests raw PGN game data, parses it, and structures it into a relational format to power an opening recommendation engine.
+This project builds an on-demand chess opponent analysis tool. A user enters any Lichess username, and the app fetches their game history, caches it locally, and surfaces opening vulnerabilities, performance trends, and strategic recommendations through a rich interactive dashboard.
 
 ## Problem Context
-The goal is to move beyond standard datasets and build a data pipeline handling complex, nested game data (PGNs). The final product will allow a user to search for a specific opponent's username, analyze their historical games, and recommend an opening (as White or Black) that maximizes winning chances against them based on their past vulnerabilities.
+
+The goal is to help a player prepare against a specific opponent by analyzing their historical games. The app answers: *"Given that I'm playing against `opponent123`, what opening should I play and what are their weaknesses?"*
+
+---
 
 ## Architecture
 
-We will implement a modern data stack:
-*   **Orchestration**: Apache Airflow (running locally via Docker) to schedule daily extractions.
-*   **Extraction & Load (EL)**: Python scripts utilizing the `chess` library to fetch games via the Lichess API, parse the PGNs into semi-structured JSON/tabular format, and load them into the Data Warehouse.
-*   **Data Warehouse**: PostgreSQL (local via Docker) to store the raw and transformed data.
-*   **Transformation (T)**: `dbt` (Data Build Tool) to transform the raw ingested data into clean, relational tables (Fact & Dimension tables) and calculate metrics (e.g., win rates by opening, blunder frequencies).
-*   **Presentation / Visualization**: A lightweight Streamlit app or Next.js web application connected to the database where users can search for an opponent and view the recommended openings.
+```
+User searches username
+        │
+        ▼
+Next.js Dashboard (filters UI)
+        │
+        ▼
+API Route → Check Postgres cache
+        │
+        ├── Cache miss / stale → Lichess API (fetch delta only)
+        │                              │
+        │                        Parse + store in Postgres
+        │
+        └── Cache fresh → skip API
+                │
+                ▼
+        Python computes metrics from cached games
+                │
+                ▼
+        Dashboard renders visuals
+```
+
+**Stack:**
+- **Frontend**: Next.js (dashboard, filters, visuals)
+- **Backend**: Next.js API routes + Python scripts for computation
+- **Data Fetch**: Lichess public API (on-demand, per search)
+- **Cache**: PostgreSQL (stores raw games, tracks last fetch time)
+- **Computation**: Python (`python-chess`, pandas) — no dbt needed
 
 ---
 
-## Proposed Changes & Phased Implementation
-
-### Phase 1: Infrastructure Setup
-*   **Docker Compose**: Set up a `docker-compose.yml` to spin up PostgreSQL and Apache Airflow.
-*   **dbt Initialization**: Initialize a dbt project connected to the PostgreSQL database.
-
-### Phase 2: Data Extraction & Loading (Airflow DAG)
-*   **Lichess API Client**: Write a Python script to fetch the latest games for given target players.
-*   **PGN Parsing**: While pure SQL parsing of PGN strings is nearly impossible, we will use Python's `python-chess` library during the extraction phase to extract key metadata (Opening name, ECO, Result, termination type) and flatten the data before loading it into a raw `raw_games` table in PostgreSQL.
-*   **Airflow Orchestration**: Wrap the extraction script into an Airflow DAG that can run daily.
-
-### Phase 3: Data Transformation (dbt)
-*   **Staging Models (`stg_games`)**: Clean raw columns, cast data types, handle missing values.
-*   **Marts Models**:
-    *   `dim_players`: Unique players and their aggregated global stats.
-    *   `dim_openings`: Catalog of openings (ECO codes, names).
-    *   `fct_player_openings`: Aggregated performance of specific players in specific openings (games played, win rate, average opponent rating).
-*   **Recommendation Logic**: Build a SQL view (`recommendation_engine`) that joins the facts to highlight openings where the target opponent has the lowest win rate or highest blunder rate.
-
-### Phase 4: Application / Dashboard
-*   Develop a user interface where a user inputs an opponent's username.
-*   The application queries the transformed dbt tables to serve a report on what openings to play to maximize winning chances.
-
----
-
-## User Review Required
+## Key Design Decisions
 
 > [!IMPORTANT]
-> Please review the architecture choices. I propose using **PostgreSQL** as the data warehouse and **Docker** to run Airflow and Postgres locally to keep the setup self-contained without needing cloud credentials immediately.
+> **No Airflow.** Scheduling is replaced by on-demand fetching. Any username can be searched — not just a hardcoded list. Airflow's overhead (3 Docker containers, metadata DB) is not justified for this use case.
 
 > [!NOTE]
-> I propose parsing the complex PGN text in **Python** (during the Airflow extraction task) rather than in dbt. While dbt is great for transformations, parsing algebraic chess notation inside standard PostgreSQL SQL is extremely inefficient and complex. Python is much better suited for this.
+> **Postgres as a smart cache, not a data warehouse.** Win rates and metrics are always computed fresh in Python at query time from the cached raw games. Only raw game records and fetch metadata are persisted.
 
-## Open Questions
+> [!NOTE]
+> **Constant: `MAX_GAMES_TO_FETCH = 1000`** applied globally to all usernames. This caps API call duration and keeps analysis relevant to recent play.
 
-> [!WARNING]
-> 1. Which chess platform's API would you like to target initially? (e.g., Lichess or Chess.com). Lichess has a very open API for downloading PGNs.
-> 2. For the final visualization, would you prefer a **Streamlit** dashboard (Python-based, very fast to build for data apps) or a custom **Next.js/React** web app?
-> 3. Do you have Docker installed on your Mac to run the Airflow and Postgres instances?
+---
+
+## Cache Behavior
+
+| Scenario | Behavior |
+|---|---|
+| Username never searched | Full fetch up to `MAX_GAMES_TO_FETCH`, store all |
+| Username cached, fetched < 24 hours ago | Use cache, skip API entirely |
+| Username cached, fetched > 24 hours ago | Incremental fetch — only games since `last_fetched` timestamp |
+
+**Postgres tables:**
+
+```sql
+cached_games         -- one row per game (raw fields)
+  username, game_id, color, result, opening_name, eco,
+  opening_ply, num_moves, time_control, rated, played_at,
+  white_rating, black_rating, accuracy, clock_times
+
+user_cache_meta      -- one row per username
+  username, last_fetched (epoch ms), game_count
+```
+
+---
+
+## Filters
+
+All filters are applied **after** fetching/caching — they slice the cached dataset for analysis. Filters are exposed in the dashboard UI.
+
+### Prep Context
+| Filter | Description | Default |
+|---|---|---|
+| **Color** | Which side you are playing — analyze opponent as White or Black | Both |
+| **Min games per opening** | Minimum sample size to surface an opening recommendation | 10 |
+
+### Data Scope
+| Filter | Description | Default |
+|---|---|---|
+| **Time range** | How far back to include games (30 / 90 / 180 / 365 days / all) | 90 days |
+| **Time control** | Bullet / Blitz / Rapid / Classical / All | Blitz |
+| **Rated games only** | Exclude casual/unrated games | Yes |
+
+### Game Quality
+| Filter | Description | Default |
+|---|---|---|
+| **Min opponent rating** | Exclude games vs. much weaker opponents (skews win rates) | Current rating − 200 |
+| **Max opponent rating** | Exclude games vs. much stronger opponents | No limit |
+| **Min game length (moves)** | Exclude very short games (disconnects, early resignations) | 10 moves |
+| **Exclude time forfeits** | Exclude losses/wins due to flagging — not opening-related | Yes |
+| **Exclude draws** | When computing win rate, ignore drawn games | No |
+
+### Opening Specificity
+| Filter | Description | Default |
+|---|---|---|
+| **Min opening ply depth** | Only count a game as belonging to an opening if theory lasted N+ half-moves | 6 |
+| **ECO family** | Restrict to a specific opening family (e.g., only E-codes / King's Indian) | All |
+
+---
+
+## Dashboard & Visuals
+
+### 1. Core Recommendation Card *(primary output)*
+- Top 3-5 openings to play against this opponent, ranked by exploitability
+- For each: win rate, games played, avg opponent accuracy, confidence indicator (low sample warning)
+
+### 2. Opening Weakness Heatmap
+- Grid/treemap of opening families (Sicilian, French, Ruy Lopez, etc.)
+- Colored by opponent's win rate — dark red = they lose most here
+- Filterable by color side
+
+### 3. ECO Code Breakdown
+- Bar chart of most-played openings by ECO code
+- Each bar split into win / draw / loss segments
+- Shows both repertoire breadth and results per line
+
+### 4. Rating Over Time
+- Line chart of opponent's rating history
+- Contextualizes whether their current skill reflects their cached games
+
+### 5. Win Rate by Color & Time Control
+- 2xN matrix: White/Black vs. Bullet/Blitz/Rapid/Classical
+- Instantly shows where they're strongest/weakest
+
+### 6. Recent Form Strip
+- Last 20 games shown as a colored strip (green = win, red = loss, grey = draw)
+- Shows if they're on a hot streak or tilting
+
+### 7. Time Trouble Collapse Rate
+- % of losses that occurred when clock < 30s remaining
+- High rate = they're beatable by playing solid and making them think
+
+### 8. Blunder Phase Chart
+- Bar chart: where in the game do their blunders occur?
+- Opening / Middlegame / Endgame breakdown
+- Informs whether to play sharp theory or drag them to a complex endgame
+
+### 9. Opening Depth Chart
+- How many moves of theory do they actually play before deviating?
+- Low depth = memorizing long lines wastes your prep time
+
+### 10. Performance by Opponent Rating Band
+- Win rate bucketed by opponent rating (e.g. +/-0-100, +/-100-200, +/-200+)
+- Shows if they punch up or only beat weaker players
+
+---
+
+## Phased Implementation
+
+### Phase 1: Infrastructure
+- [ ] Simplify `docker-compose.yml` — remove Airflow containers, keep only Postgres
+- [ ] Create `cached_games` and `user_cache_meta` tables in Postgres init SQL
+- [ ] Remove dbt project (no longer needed)
+
+### Phase 2: On-Demand Fetch & Cache
+- [ ] Refactor `LichessClient` — clean up, confirm `since` param support
+- [ ] Write cache check logic: miss / fresh / stale -> incremental fetch
+- [ ] Rewrite loader to upsert into `cached_games` (skip duplicates by `game_id`)
+- [ ] Update Next.js API route (`/api/analyze`) to orchestrate: check cache -> fetch -> compute -> return
+
+### Phase 3: Computation Engine
+- [ ] Write Python metric functions (win rate, blunder phase, time trouble rate, opening depth, etc.)
+- [ ] Apply all filters before computing metrics
+- [ ] Return structured JSON payload to dashboard
+
+### Phase 4: Dashboard & Visuals
+- [ ] Filters UI panel (color, time range, time control, rated only, quality filters)
+- [ ] Core recommendation card
+- [ ] Opening weakness heatmap
+- [ ] ECO breakdown bar chart
+- [ ] Recent form strip
+- [ ] Remaining visuals (rating trend, blunder phase, time trouble, opening depth, rating band performance)
+
+---
 
 ## Verification Plan
 
-### Automated Tests
-*   Run dbt tests (`dbt test`) to ensure data integrity (unique keys, non-null constraints) in the transformed tables.
-*   Unit test the Python PGN parser to ensure it accurately extracts metadata from complex PGNs.
+### Automated
+- Unit test metric functions with known game datasets (assert correct win rates, blunder counts)
+- Test cache logic: verify incremental fetch only pulls games after `last_fetched`
+- Test filter logic: verify each filter correctly subsets the game list
 
-### Manual Verification
-*   Trigger the Airflow DAG manually and verify that the raw tables in Postgres are populated.
-*   Search for a known player in the final dashboard and verify that the opening recommendations make sense based on their Lichess profile.
+### Manual
+- Search a known GM (e.g., `DrNykterstein`) and verify stats align with their known Lichess profile
+- Search a low-volume username (< 10 games) and verify the low-confidence warning appears
+- Search the same username twice within 6 hours and verify the second call skips the API

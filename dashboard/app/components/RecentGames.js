@@ -55,6 +55,7 @@ export default function RecentGames({ games, targetUser }) {
               <th>Speed</th>
               <th>Moves</th>
               <th>Date</th>
+              <th>Link</th>
             </tr>
           </thead>
           <tbody>
@@ -99,6 +100,19 @@ export default function RecentGames({ games, targetUser }) {
                   </td>
                   <td style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
                     {formatDate(game.played_at)}
+                  </td>
+                  <td>
+                    {game.game_id ? (
+                      <a
+                        href={`https://lichess.org/${game.game_id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="lichess-link"
+                        title="View on Lichess"
+                      >
+                        ↗
+                      </a>
+                    ) : "—"}
                   </td>
                 </tr>
               );

@@ -94,6 +94,8 @@ function RecommendationCard({ rec }) {
   const opportunityLevel =
     rec.opportunity_score >= 65 ? "high" : rec.opportunity_score >= 45 ? "medium" : "low";
 
+  const gameLinks = (rec.game_ids || []).slice(0, 5);
+
   return (
     <div className={`rec-card ${rec.recommended_color === "white" ? "white-rec" : "black-rec"}`}>
       <div className="rec-card-header">
@@ -165,6 +167,26 @@ function RecommendationCard({ rec }) {
           </div>
         </div>
       </div>
+
+      {/* Lichess game links */}
+      {gameLinks.length > 0 && (
+        <div className="rec-game-links">
+          <span className="rec-game-links-label">Study games:</span>
+          {gameLinks.map((gid) => (
+            <a
+              key={gid}
+              href={`https://lichess.org/${gid}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="rec-game-link"
+              title={`View game ${gid} on Lichess`}
+            >
+              {gid}
+            </a>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
+
